@@ -1,0 +1,41 @@
+name: Trigger Kaggle GPU Auto-Encoder
+
+on:
+  workflow_dispatch:
+
+jobs:
+  push-to-kaggle:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python & Kaggle CLI
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Kaggle CLI
+        run: pip install -q kaggle
+
+      - name: Configure Kaggle Credentials
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          mkdir -p ~/.kaggle
+          python3 -c "import json,os; json.dump({'username':os.environ['KAGGLE_USERNAME'],'key':os.environ['KAGGLE_KEY']}, open(os.path.expanduser('~/.kaggle/kaggle.json'),'w'))"
+          chmod 600 ~/.kaggle/kaggle.json
+
+      - name: Inject Kaggle Username & Push Auto-Run GPU Kernel
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+        run: |
+          python3 - << 'EOF'
+          import json, os
+          p = "kaggle-kernel/kernel-metadata.json"
+          m = json.load(open(p))
+          m["id"] = f"{os.environ['KAGGLE_USERNAME']}/cinevault-auto-gpu-encoder"
+          json.dump(m, open(p, "w"), indent=2)
+          EOF
+          kaggle kernels push -p ./kaggle-kernel

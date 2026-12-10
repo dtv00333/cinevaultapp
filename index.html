@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CineVault PSA — 24/7 Auto-Queue Netflix Streaming</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js"></script>
+</head>
+<body class="bg-[#0b0b0f] text-zinc-100 min-h-screen font-sans antialiased flex flex-col">
+
+  <header class="sticky top-0 z-30 bg-[#0b0b0f]/95 backdrop-blur-md border-b border-zinc-800">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5">
+        <span class="w-8 h-8 rounded bg-[#e50914] flex items-center justify-center font-black text-white text-sm">CV</span>
+        <span class="text-lg sm:text-xl font-extrabold tracking-tight">CINE<span class="text-[#e50914]">VAULT</span>
+          <span class="hidden sm:inline-block ml-1.5 text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">AUTO-QUEUE 24/7</span>
+        </span>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <input id="searchBox" type="text" placeholder="Search movies..." class="hidden md:block w-52 px-3 py-1.5 rounded-full bg-[#14141c] border border-zinc-800 text-sm text-white focus:outline-none focus:border-[#e50914]" />
+        <button id="openAddBtn" type="button" class="px-3 py-1.5 rounded-lg bg-[#e50914] hover:bg-red-700 text-white text-xs font-bold">+ Add 4K Video</button>
+        <a id="m3uDownloadLink" href="#" target="_blank" class="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-300 text-xs font-bold">Master .m3u</a>
+        <button id="settingsBtn" type="button" class="px-2.5 py-1.5 rounded-lg bg-[#14141c] hover:bg-zinc-800 border border-zinc-700 text-xs font-semibold text-zinc-200">⚙️</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+    <!-- Worker URL Setup Banner -->
+    <div id="setupBox" class="hidden bg-[#14141c] border border-amber-500/40 rounded-2xl p-5 space-y-3">
+      <div class="text-sm font-bold text-amber-300">Connect Cloudflare Worker URL (1-Time Setup)</div>
+      <div class="flex flex-col sm:flex-row gap-2">
+        <input id="workerInput" type="url" placeholder="https://cinevault.yourname.workers.dev" class="flex-1 px-3 py-2 rounded-lg bg-[#0b0b0f] border border-zinc-700 text-sm text-white" />
+        <button id="saveWorkerBtn" type="button" class="px-5 py-2 rounded-lg bg-[#e50914] text-white text-sm font-bold">Connect</button>
+      </div>
+    </div>
+
+    <!-- + Add 4K Video Auto-Queue Panel -->
+    <div id="addPanel" class="hidden bg-[#14141c] border border-[#e50914]/50 rounded-2xl p-5 space-y-4">
+      <div class="flex items-center justify-between">
+        <div>
+          <h2 class="text-base font-bold text-white">Send 4K Video to Kaggle GPU</h2>
+          <p class="text-xs text-zinc-400">Paste Google Drive Share Link, Direct 4K URL, YouTube Link, or Magnet Link — Kaggle GPU will auto-download &amp; convert to Multi-Audio 4K/1080p/720p/480p!</p>
+        </div>
+        <button id="closeAddBtn" type="button" class="text-xs px-2.5 py-1 rounded bg-zinc-800 text-zinc-300">Close</button>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-12 gap-3">
+        <input id="jobUrl" type="text" placeholder="Paste Drive / Direct URL / YouTube / Magnet link..." class="md:col-span-6 px-3 py-2 rounded-lg bg-[#0b0b0f] border border-zinc-700 text-sm text-white" />
+        <input id="jobTitle" type="text" placeholder="Movie Title (optional)" class="md:col-span-3 px-3 py-2 rounded-lg bg-[#0b0b0f] border border-zinc-700 text-sm text-white" />
+        <input id="jobPin" type="password" placeholder="Admin PIN (if set)" class="md:col-span-2 px-3 py-2 rounded-lg bg-[#0b0b0f] border border-zinc-700 text-sm text-white" />
+        <button id="submitJobBtn" type="button" class="md:col-span-1 py-2 rounded-lg bg-[#e50914] hover:bg-red-700 text-white text-sm font-bold">Go</button>
+      </div>
+      <p id="jobSubmitMsg" class="text-xs text-emerald-400"></p>
+    </div>
+
+    <!-- Live Queue Progress Box -->
+    <div id="queueBox" class="hidden bg-[#14141c] border border-zinc-800 rounded-2xl p-4 space-y-2.5">
+      <div class="flex items-center justify-between">
+        <span class="text-xs font-bold uppercase tracking-wider text-amber-300">⚡ Live Auto-Encoder Queue (Updates every 10s)</span>
+        <button id="refreshQueueBtn" type="button" class="text-xs text-zinc-400 hover:text-white">Refresh</button>
+      </div>
+      <div id="queueList" class="space-y-2"></div>
+    </div>
+
+    <!-- Adaptive Multi-Audio + 4K/1080p/720p/480p Player -->
+    <div id="playerWrap" class="hidden bg-black rounded-2xl overflow-hidden border border-zinc-800 shadow-2xl">
+      <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 bg-[#14141c] border-b border-zinc-800">
+        <div class="min-w-0">
+          <h2 id="nowPlaying" class="text-sm sm:text-base font-bold text-white truncate"></h2>
+          <p id="pStatus" class="text-xs text-emerald-400"></p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <select id="audioSelect" class="hidden px-2.5 py-1.5 rounded-lg bg-[#0b0b0f] border border-amber-500/50 text-xs font-semibold text-amber-300"></select>
+          <select id="qualitySelect" class="px-2.5 py-1.5 rounded-lg bg-[#0b0b0f] border border-zinc-700 text-xs font-semibold text-white">
+            <option value="-1">Auto Quality</option>
+          </select>
+          <button id="closePlayerBtn" type="button" class="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-[#e50914] text-xs font-bold text-white">Close</button>
+        </div>
+      </div>
+      <video id="vid" controls playsinline class="w-full aspect-video bg-black"></video>
+    </div>
+
+    <div id="statusMsg" class="text-sm text-zinc-400"></div>
+    <div id="grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5"></div>
+  </main>
+
+  <script>
+    const DEFAULT_WORKER_URL = "";
+    let WORKER_URL = (localStorage.getItem('cinevault_worker_url') || DEFAULT_WORKER_URL).replace(/\/+$/, '');
+    let allMovies = [];
+    let lastDoneCount = 0;
+    let hls = null;
+
+    const setupBox = document.getElementById('setupBox');
+    const workerInput = document.getElementById('workerInput');
+    const grid = document.getElementById('grid');
+    const statusMsg = document.getElementById('statusMsg');
+    const m3uLink = document.getElementById('m3uDownloadLink');
+
+    function updateLinks() {
+      m3uLink.href = WORKER_URL ? (WORKER_URL + '/playlist.m3u') : '#';
+    }
+
+    async function fetchMovies() {
+      updateLinks();
+      if (!WORKER_URL) {
+        setupBox.classList.remove('hidden');
+        statusMsg.textContent = 'Click ⚙️ or enter your Cloudflare Worker URL above.';
+        return;
+      }
+      try {
+        const res = await fetch(WORKER_URL + '/api/movies');
+        allMovies = await res.json();
+        statusMsg.textContent = allMovies.length ? `${allMovies.length} title(s) live • 24/7 Google Drive HLS` : 'Library empty — click "+ Add 4K Video" to encode your first movie!';
+        renderGrid();
+      } catch (err) {
+        setupBox.classList.remove('hidden');
+        statusMsg.textContent = 'Worker connection error: ' + err.message;
+      }
+    }
+
+    async function fetchQueue() {
+      if (!WORKER_URL) return;
+      try {
+        const res = await fetch(WORKER_URL + '/api/queue');
+        const q = await res.json();
+        const box = document.getElementById('queueBox');
+        const listEl = document.getElementById('queueList');
+        if (!Array.isArray(q) || !q.length) { box.classList.add('hidden'); return; }
+
+        const doneCount = q.filter(j => j.status === 'done').length;
+        if (doneCount > lastDoneCount) { lastDoneCount = doneCount; fetchMovies(); }
+
+        const visible = q.slice(0, 5);
+        box.classList.remove('hidden');
+        listEl.innerHTML = visible.map(j => {
+          const badge = j.status === 'done' ? 'bg-emerald-500/20 text-emerald-400'
+            : j.status === 'error' ? 'bg-red-500/20 text-red-400'
+            : 'bg-amber-500/20 text-amber-300';
+          return `
+            <div class="bg-[#0b0b0f] border border-zinc-800 rounded-xl p-3 space-y-1.5">
+              <div class="flex items-center justify-between gap-2 text-xs">
+                <span class="font-bold text-white truncate">${j.title || j.url}</span>
+                <span class="px-2 py-0.5 rounded font-bold uppercase ${badge}">${j.status} ${j.progress ? j.progress + '%' : ''}</span>
+              </div>
+              <div class="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                <div class="h-full bg-gradient-to-r from-[#e50914] to-emerald-400 transition-all" style="width:${j.progress || 0}%"></div>
+              </div>
+              <div class="flex justify-between text-[11px] text-zinc-400">
+                <span>${j.stage || ''}</span>
+                <span>ETA: ${j.eta || '--:--'}</span>
+              </div>
+            </div>`;
+        }).join('');
+      } catch (_) {}
+    }
+
+    function renderGrid() {
+      const q = (document.getElementById('searchBox').value || '').trim().toLowerCase();
+      const filtered = allMovies.filter(m => !q || (m.title || '').toLowerCase().includes(q));
+      grid.innerHTML = filtered.map((m, i) => {
+        const audios = (m.audios && m.audios.length) ? `<div class="text-xs text-amber-300">🔊 ${m.audios.join(' • ')}</div>` : '';
+        return `
+          <div class="bg-[#14141c] border border-zinc-800 hover:border-[#e50914]/60 rounded-2xl p-5 space-y-3 transition-all">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-bold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400">${m.resolution || 'ABR HLS'}</span>
+              <span class="text-xs text-zinc-400">${m.compSizeGB || 1.5} GB</span>
+            </div>
+            <h3 class="text-base font-bold text-white leading-snug">${m.title}</h3>
+            ${audios}
+            <p class="text-xs text-zinc-400">${m.origSizeGB || 10} GB &rarr; ${m.compSizeGB || 1.5} GB • ${m.codec || 'H.264 ABR'}</p>
+            <div class="flex gap-2 pt-2">
+              <button data-play="${i}" class="flex-1 py-2 rounded-lg bg-[#e50914] hover:bg-red-700 text-white text-xs font-bold">Play 4K/HD</button>
+              <button data-copy="${i}" class="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-emerald-400 text-xs font-semibold">Copy .m3u8</button>
+            </div>
+          </div>`;
+      }).join('');
+      grid.querySelectorAll('[data-play]').forEach(btn => btn.addEventListener('click', () => {
+        const m = filtered[parseInt(btn.dataset.play, 10)];
+        if (m) playStream(m.streamUrl, m.title);
+      }));
+      grid.querySelectorAll('[data-copy]').forEach(btn => btn.addEventListener('click', () => {
+        const m = filtered[parseInt(btn.dataset.copy, 10)];
+        if (m) navigator.clipboard.writeText(m.streamUrl).then(() => { btn.textContent = 'Copied!'; setTimeout(() => btn.textContent = 'Copy .m3u8', 1500); });
+      }));
+    }
+
+    function playStream(url, title) {
+      const wrap = document.getElementById('playerWrap'); const v = document.getElementById('vid');
+      const st = document.getElementById('pStatus'); const qs = document.getElementById('qualitySelect'); const as = document.getElementById('audioSelect');
+      document.getElementById('nowPlaying').textContent = title; st.textContent = 'Loading Multi-Audio HLS...'; wrap.classList.remove('hidden');
+      qs.innerHTML = '<option value="-1">Auto Quality</option>'; as.innerHTML = ''; as.classList.add('hidden');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (hls) hls.destroy();
+      if (Hls.isSupported()) {
+        hls = new Hls(); hls.loadSource(url); hls.attachMedia(v);
+        hls.on(Hls.Events.MANIFEST_PARSED, (_, data) => {
+          data.levels.forEach((lvl, idx) => {
+            const opt = document.createElement('option'); opt.value = idx;
+            opt.textContent = (lvl.height ? lvl.height + 'p' : 'Track ' + (idx + 1)) + ' (' + Math.round((lvl.bitrate || 0) / 1000) + ' kbps)';
+            qs.appendChild(opt);
+          });
+          st.textContent = `Streaming Live (${data.levels.length} qualities)`; v.play().catch(() => {});
+        });
+        hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_, data) => {
+          if (data.audioTracks && data.audioTracks.length) {
+            as.innerHTML = '';
+            data.audioTracks.forEach((tr, idx) => {
+              const opt = document.createElement('option'); opt.value = idx;
+              opt.textContent = '🔊 ' + (tr.name || tr.lang || ('Audio ' + (idx + 1)));
+              as.appendChild(opt);
+            });
+            as.classList.remove('hidden');
+          }
+        });
+      } else { v.src = url; v.play().catch(() => {}); }
+    }
+
+    document.getElementById('openAddBtn').addEventListener('click', () => document.getElementById('addPanel').classList.toggle('hidden'));
+    document.getElementById('closeAddBtn').addEventListener('click', () => document.getElementById('addPanel').classList.add('hidden'));
+    document.getElementById('submitJobBtn').addEventListener('click', async () => {
+      const msg = document.getElementById('jobSubmitMsg');
+      const url = document.getElementById('jobUrl').value.trim();
+      const title = document.getElementById('jobTitle').value.trim();
+      const pin = document.getElementById('jobPin').value.trim();
+      if (!WORKER_URL) { msg.textContent = 'Connect Worker URL first!'; return; }
+      if (!url) { msg.textContent = 'Paste a video URL or Magnet link first!'; return; }
+      msg.textContent = 'Sending to Kaggle GPU...';
+      try {
+        const res = await fetch(WORKER_URL + '/api/queue', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url, title, pin })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed');
+        msg.textContent = '✅ Queued! Kaggle GPU will boot and start converting in 1-3 minutes.';
+        document.getElementById('jobUrl').value = ''; document.getElementById('jobTitle').value = '';
+        fetchQueue();
+      } catch (e) { msg.textContent = '❌ ' + e.message; }
+    });
+
+    document.getElementById('qualitySelect').addEventListener('change', e => { if (hls) hls.currentLevel = parseInt(e.target.value, 10); });
+    document.getElementById('audioSelect').addEventListener('change', e => { if (hls) hls.audioTrack = parseInt(e.target.value, 10); });
+    document.getElementById('closePlayerBtn').addEventListener('click', () => { const v = document.getElementById('vid'); v.pause(); if (hls) hls.destroy(); document.getElementById('playerWrap').classList.add('hidden'); });
+    document.getElementById('searchBox').addEventListener('input', renderGrid);
+    document.getElementById('refreshQueueBtn').addEventListener('click', fetchQueue);
+    document.getElementById('settingsBtn').addEventListener('click', () => { workerInput.value = WORKER_URL; setupBox.classList.toggle('hidden'); });
+    document.getElementById('saveWorkerBtn').addEventListener('click', () => {
+      const val = workerInput.value.trim().replace(/\/+$/, '');
+      if (!val.startsWith('https://')) return;
+      WORKER_URL = val; localStorage.setItem('cinevault_worker_url', WORKER_URL);
+      setupBox.classList.add('hidden'); fetchMovies(); fetchQueue();
+    });
+
+    fetchMovies();
+    fetchQueue();
+    setInterval(fetchQueue, 10000);
+  </script>
+</body>
+</html>
