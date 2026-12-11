@@ -39,6 +39,22 @@ gpu_lines = [l for l in subprocess.run('nvidia-smi -L || true', shell=True, capt
 NUM_GPUS = len(gpu_lines)
 print(f'Active GPUs: {NUM_GPUS} | /tmp free: {shutil.disk_usage("/tmp").free / (1024**3):.1f} GB')
 
+import random
+def http(method, url, **kw):
+    """requests call that retries Drive rate limits (403 rateLimit / 429) and 5xx, and shows Google's reason on failure."""
+    kw.setdefault('timeout', 120)
+    for attempt in range(7):
+        r = requests.request(method, url, **kw)
+        body = r.text[:400] if not r.ok else ''
+        retry = r.status_code in (429, 500, 502, 503, 504) or (r.status_code == 403 and 'ateLimit' in body)
+        if r.ok or not retry or attempt == 6:
+            if not r.ok:
+                raise RuntimeError(f'Drive {method} {r.status_code}: {body}')
+            return r
+        wait = min(60, 2 ** attempt) + random.random()
+        print(f'  Drive busy ({r.status_code}), retrying in {wait:.0f}s...')
+        time.sleep(wait)
+
 _tok = {'val': None, 'exp': 0}
 def get_token():
     if _tok['val'] and time.time() < _tok['exp']: return _tok['val']
@@ -55,52 +71,66 @@ def gd_find(parent_id, name, folder_only=False):
     safe = name.replace('\\', '\\\\').replace("'", "\\'")
     q = f"'{parent_id}' in parents and name='{safe}' and trashed=false"
     if folder_only: q += " and mimeType='application/vnd.google-apps.folder'"
-    r = requests.get('https://www.googleapis.com/drive/v3/files', params={'q': q, 'fields': 'files(id,name)', 'pageSize': 1}, headers={'Authorization': f'Bearer {get_token()}'}, timeout=20)
-    if not r.ok: raise RuntimeError(f'Drive search failed in folder {parent_id}: {r.status_code} {r.text[:300]}')
+    r = http('GET', 'https://www.googleapis.com/drive/v3/files', params={'q': q, 'fields': 'files(id,name)', 'pageSize': 1}, headers={'Authorization': f'Bearer {get_token()}'}, timeout=30)
     fs = r.json().get('files', [])
     return fs[0]['id'] if fs else None
 
 def gd_mkdir(parent_id, name):
     fid = gd_find(parent_id, name, folder_only=True)
     if fid: return fid
-    r = requests.post('https://www.googleapis.com/drive/v3/files', headers={'Authorization': f'Bearer {get_token()}', 'Content-Type': 'application/json'}, json={'name': name, 'mimeType': 'application/vnd.google-apps.folder', 'parents': [parent_id]}, timeout=20)
-    r.raise_for_status()
+    r = http('POST', 'https://www.googleapis.com/drive/v3/files', headers={'Authorization': f'Bearer {get_token()}', 'Content-Type': 'application/json'}, json={'name': name, 'mimeType': 'application/vnd.google-apps.folder', 'parents': [parent_id]}, timeout=30)
     return r.json()['id']
 
 def gd_read_json(name, fallback):
     fid = gd_find(GD_ROOT_FOLDER, name)
     if not fid: return fallback
-    r = requests.get(f'https://www.googleapis.com/drive/v3/files/{fid}?alt=media', headers={'Authorization': f'Bearer {get_token()}'}, timeout=20)
+    r = http('GET', f'https://www.googleapis.com/drive/v3/files/{fid}?alt=media', headers={'Authorization': f'Bearer {get_token()}'}, timeout=30)
     try: return r.json()
     except Exception: return fallback
 
-def gd_upload_bytes(parent_id, name, data_bytes, mime='application/octet-stream'):
-    fid = gd_find(parent_id, name)
+def gd_upload_bytes(parent_id, name, data_bytes, mime='application/octet-stream', known_new=False):
+    fid = None if known_new else gd_find(parent_id, name)
     hdr = {'Authorization': f'Bearer {get_token()}'}
     if fid:
-        r = requests.patch(f'https://www.googleapis.com/upload/drive/v3/files/{fid}?uploadType=media', headers={**hdr, 'Content-Type': mime}, data=data_bytes, timeout=60)
+        http('PATCH', f'https://www.googleapis.com/upload/drive/v3/files/{fid}?uploadType=media', headers={**hdr, 'Content-Type': mime}, data=data_bytes)
     else:
         meta = json.dumps({'name': name, 'parents': [parent_id]}).encode()
         b = b'cv_auto_boundary'
         body = b'--'+b+b'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+meta+b'\r\n--'+b+b'\r\nContent-Type: '+mime.encode()+b'\r\n\r\n'+data_bytes+b'\r\n--'+b+b'--'
-        r = requests.post('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', headers={**hdr, 'Content-Type': 'multipart/related; boundary=cv_auto_boundary'}, data=body, timeout=60)
-    r.raise_for_status()
+        http('POST', 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', headers={**hdr, 'Content-Type': 'multipart/related; boundary=cv_auto_boundary'}, data=body)
 
 def gd_write_json(name, obj):
     gd_upload_bytes(GD_ROOT_FOLDER, name, json.dumps(obj, indent=2).encode('utf-8'), 'application/json')
 
-def gd_upload_tree(local_dir, remote_parent_id):
+def gd_list_names(parent_id):
+    names, page = set(), None
+    while True:
+        params = {'q': f"'{parent_id}' in parents and trashed=false", 'fields': 'nextPageToken,files(name)', 'pageSize': 1000}
+        if page: params['pageToken'] = page
+        d = http('GET', 'https://www.googleapis.com/drive/v3/files', params=params, headers={'Authorization': f'Bearer {get_token()}'}).json()
+        names |= {f['name'] for f in d.get('files', [])}
+        page = d.get('nextPageToken')
+        if not page: return names
+
+def gd_upload_tree(local_dir, remote_parent_id, on_progress=None):
     fmap = {local_dir: remote_parent_id}
     tasks = []
     for r, dirs, fs in os.walk(local_dir):
         pid = fmap[r]
         for d in sorted(dirs): fmap[os.path.join(r, d)] = gd_mkdir(pid, d)
-        for fn in sorted(fs): tasks.append((pid, fn, os.path.join(r, fn)))
+        have = gd_list_names(pid)          # resume: skip segments uploaded by an earlier try
+        for fn in sorted(fs):
+            if fn == 'meta.json': continue
+            if fn.endswith('.m3u8') or fn not in have: tasks.append((pid, fn, os.path.join(r, fn), fn not in have))
+    total, done = len(tasks), [0]
+    print(f'  Uploading {total} file(s) to Drive...')
     def _up(item):
-        pid, fn, fp = item
+        pid, fn, fp, new = item
         mime = 'application/vnd.apple.mpegurl' if fn.endswith('.m3u8') else 'video/mp2t'
-        with open(fp, 'rb') as f: gd_upload_bytes(pid, fn, f.read(), mime)
-    with ThreadPoolExecutor(max_workers=8) as ex:
+        with open(fp, 'rb') as f: gd_upload_bytes(pid, fn, f.read(), mime, known_new=new)
+        done[0] += 1
+        if on_progress and (done[0] % 50 == 0 or done[0] == total): on_progress(done[0], total)
+    with ThreadPoolExecutor(max_workers=3) as ex:
         list(ex.map(_up, tasks))
 
 def update_job(jid, **fields):
@@ -174,10 +204,23 @@ def process_job(job):
     title = job.get('title', '').strip() or os.path.splitext(fname)[0].replace('.', ' ').replace('_', ' ').strip()
     slug = re.sub(r'[^a-z0-9]+', '_', title.lower()).strip('_') or f'movie_{int(time.time())}'
     local_dir = os.path.join(WORK_ROOT, f'hls_{slug}')
+    meta_path = os.path.join(local_dir, 'meta.json')
+    orig_gb = os.path.getsize(src_path) / (1024 ** 3)
+    master_path = os.path.join(local_dir, 'master.m3u8')
+    if not os.path.exists(meta_path) and os.path.exists(master_path):
+        # encode finished in an earlier try (older script without meta.json): rebuild the summary from the files
+        mtxt = open(master_path, encoding='utf-8').read()
+        quals = [q[0] for q in QUALITY_PROFILES if os.path.exists(os.path.join(local_dir, q[0], 'index.m3u8'))]
+        if quals:
+            json.dump({'qualities': quals, 'audios': re.findall(r'TYPE=AUDIO[^\n]*?NAME="([^"]*)"', mtxt)}, open(meta_path, 'w'))
+    if os.path.exists(meta_path):
+        meta = json.load(open(meta_path))
+        print(f'  Reusing earlier encode of "{title}" from this session')
+        update_job(jid, status='syncing', progress=85, stage='Re-using earlier encode, uploading to Google Drive...', eta='--:--')
+        return finish_job(jid, t0, slug, title, local_dir, dl_dir, orig_gb, meta['qualities'], meta['audios'])
     if os.path.exists(local_dir): shutil.rmtree(local_dir)
     os.makedirs(local_dir, exist_ok=True)
 
-    orig_gb = os.path.getsize(src_path) / (1024 ** 3)
     dur_sec, src_h, audios = probe_media(src_path)
     active_q = [p for p in QUALITY_PROFILES if p[1] <= src_h + 60] or [QUALITY_PROFILES[-1]]
 
@@ -205,13 +248,17 @@ def process_job(job):
         master.append(f'#EXT-X-STREAM-INF:BANDWIDTH={(vk+AUDIO_KBPS)*1000},RESOLUTION={qw}x{qh},NAME="{ql}"{audio_attr}')
         master.append(f'{ql}/index.m3u8')
     open(os.path.join(local_dir, 'master.m3u8'), 'w', encoding='utf-8').write('\n'.join(master) + '\n')
+    json.dump({'qualities': [p[0] for p in active_q], 'audios': enc_audios}, open(meta_path, 'w'))
+    return finish_job(jid, t0, slug, title, local_dir, dl_dir, orig_gb, [p[0] for p in active_q], enc_audios)
 
-    update_job(jid, status='syncing', progress=85, stage='Uploading to Google Drive...', eta='00:45')
-    gd_upload_tree(local_dir, gd_mkdir(GD_ROOT_FOLDER, slug))
+def finish_job(jid, t0, slug, title, local_dir, dl_dir, orig_gb, qualities, enc_audios):
+    update_job(jid, status='syncing', progress=85, stage='Uploading to Google Drive...', eta='--:--')
+    gd_upload_tree(local_dir, gd_mkdir(GD_ROOT_FOLDER, slug),
+                   on_progress=lambda d, t: update_job(jid, status='syncing', progress=85 + int(d / t * 14), stage=f'Uploading to Google Drive ({d}/{t})', eta='--:--'))
 
     out_gb = folder_size_gb(local_dir)
     lib = [m for m in gd_read_json('library.json', []) if m.get('id') != slug]
-    lib.insert(0, {'id': slug, 'title': title, 'origSizeGB': round(orig_gb,2), 'compSizeGB': round(out_gb,2), 'codec': 'H.264 Kaggle GPU ABR', 'resolution': ' / '.join(p[0] for p in active_q), 'audios': enc_audios, 'streamPath': f'/hls/{slug}/master.m3u8'})
+    lib.insert(0, {'id': slug, 'title': title, 'origSizeGB': round(orig_gb,2), 'compSizeGB': round(out_gb,2), 'codec': 'H.264 ' + ('GPU' if NUM_GPUS else 'CPU') + ' ABR', 'resolution': ' / '.join(qualities), 'audios': enc_audios, 'streamPath': f'/hls/{slug}/master.m3u8'})
     gd_write_json('library.json', lib)
 
     shutil.rmtree(dl_dir, ignore_errors=True); shutil.rmtree(local_dir, ignore_errors=True)
@@ -222,9 +269,10 @@ def process_job(job):
 os.makedirs(WORK_ROOT, exist_ok=True)
 
 # Startup check: prove we are looking at the same Drive folder and queue as the Worker
-_fr = requests.get(f'https://www.googleapis.com/drive/v3/files/{GD_ROOT_FOLDER}', params={'fields': 'name,mimeType'}, headers={'Authorization': f'Bearer {get_token()}'}, timeout=20)
-if not _fr.ok:
-    raise SystemExit(f'Cannot open GD_ROOT_FOLDER ({GD_ROOT_FOLDER[:6]}...): {_fr.status_code} {_fr.text[:300]}  -> check the Kaggle secrets match the Cloudflare ones')
+try:
+    _fr = http('GET', f'https://www.googleapis.com/drive/v3/files/{GD_ROOT_FOLDER}', params={'fields': 'name,mimeType'}, headers={'Authorization': f'Bearer {get_token()}'}, timeout=30)
+except Exception as e:
+    raise SystemExit(f'Cannot open GD_ROOT_FOLDER ({GD_ROOT_FOLDER[:6]}...): {e}  -> check the Kaggle secrets match the Cloudflare ones')
 _q0 = gd_read_json('queue.json', None)
 print(f"Drive folder: {_fr.json().get('name')} | queue.json: " + ('NOT FOUND' if _q0 is None else f"{len(_q0)} job(s), statuses: {[j.get('status') for j in _q0]}"))
 while True:
@@ -236,4 +284,5 @@ while True:
         try: process_job(job)
         except Exception as e:
             print('Job error:', e)
-            update_job(job['id'], status='error', stage=str(e)[:120], eta='--:--')
+            try: update_job(job['id'], status='error', stage=str(e)[:120], eta='--:--')
+            except Exception as e2: print('Could not mark job as error:', e2)
