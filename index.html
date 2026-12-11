@@ -60,7 +60,10 @@
     <div id="queueBox" class="hidden bg-[#14141c] border border-zinc-800 rounded-2xl p-4 space-y-2.5">
       <div class="flex items-center justify-between">
         <span class="text-xs font-bold uppercase tracking-wider text-amber-300">⚡ Live Auto-Encoder Queue (Updates every 10s)</span>
-        <button id="refreshQueueBtn" type="button" class="text-xs text-zinc-400 hover:text-white">Refresh</button>
+        <div class="flex items-center gap-3">
+          <button id="clearFinishedBtn" type="button" class="text-xs text-zinc-400 hover:text-white">Clear finished</button>
+          <button id="refreshQueueBtn" type="button" class="text-xs text-zinc-400 hover:text-white">Refresh</button>
+        </div>
       </div>
       <div id="queueList" class="space-y-2"></div>
     </div>
@@ -145,7 +148,10 @@
             <div class="bg-[#0b0b0f] border border-zinc-800 rounded-xl p-3 space-y-1.5">
               <div class="flex items-center justify-between gap-2 text-xs">
                 <span class="font-bold text-white truncate">${j.title || j.url}</span>
-                <span class="px-2 py-0.5 rounded font-bold uppercase ${badge}">${j.status} ${j.progress ? j.progress + '%' : ''}</span>
+                <span class="flex items-center gap-2">
+                  <span class="px-2 py-0.5 rounded font-bold uppercase ${badge}">${j.status} ${j.progress ? j.progress + '%' : ''}</span>
+                  <button data-qdel="${j.id}" title="Remove from queue" class="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-red-900 text-zinc-300">🗑</button>
+                </span>
               </div>
               <div class="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
                 <div class="h-full bg-gradient-to-r from-[#e50914] to-emerald-400 transition-all" style="width:${j.progress || 0}%"></div>
@@ -156,7 +162,38 @@
               </div>
             </div>`;
         }).join('');
+        listEl.querySelectorAll('[data-qdel]').forEach(btn => btn.addEventListener('click', () => {
+          const job = visible.find(j => j.id === btn.dataset.qdel);
+          if (!job) return;
+          if (['downloading', 'encoding', 'syncing'].includes(job.status) &&
+              !confirm('This job is running on Kaggle right now. Remove it from the list anyway?')) return;
+          removeFromQueue({ id: job.id });
+        }));
       } catch (_) {}
+    }
+
+    // Admin PIN: use the PIN box if filled, otherwise ask once and remember until the page is closed
+    let cachedPin = '';
+    function getPin() {
+      const box = document.getElementById('jobPin').value.trim();
+      if (box) return box;
+      if (!cachedPin) cachedPin = (prompt('Admin PIN') || '').trim();
+      return cachedPin;
+    }
+
+    async function removeFromQueue(payload) {
+      const pin = getPin();
+      if (!pin) return;
+      try {
+        const res = await fetch(WORKER_URL + '/api/queue/remove', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...payload, pin })
+        });
+        const data = await res.json();
+        if (res.status === 403) cachedPin = '';
+        if (!res.ok) throw new Error(data.error || 'Failed');
+      } catch (e) { alert('Could not remove: ' + e.message); }
+      fetchQueue();
     }
 
     function renderGrid() {
@@ -187,7 +224,7 @@
       grid.querySelectorAll('[data-del]').forEach(btn => btn.addEventListener('click', async () => {
         const m = filtered[parseInt(btn.dataset.del, 10)];
         if (!m || !confirm('Remove "' + m.title + '"? Its Drive folder goes to Trash (restorable for 30 days).')) return;
-        const pin = prompt('Admin PIN');
+        const pin = getPin();
         if (!pin) return;
         try {
           const res = await fetch(WORKER_URL + '/api/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: m.id, pin }) });
@@ -263,6 +300,7 @@
     document.getElementById('closePlayerBtn').addEventListener('click', () => { const v = document.getElementById('vid'); v.pause(); if (hls) hls.destroy(); document.getElementById('playerWrap').classList.add('hidden'); });
     document.getElementById('searchBox').addEventListener('input', renderGrid);
     document.getElementById('refreshQueueBtn').addEventListener('click', fetchQueue);
+    document.getElementById('clearFinishedBtn').addEventListener('click', () => removeFromQueue({ clearFinished: true }));
     document.getElementById('settingsBtn').addEventListener('click', () => { workerInput.value = WORKER_URL; setupBox.classList.toggle('hidden'); });
     document.getElementById('saveWorkerBtn').addEventListener('click', () => {
       const val = workerInput.value.trim().replace(/\/+$/, '');
