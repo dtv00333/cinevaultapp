@@ -35,7 +35,7 @@ AUDIO_KBPS   = 128
 NVENC_PRESET = 'p4'
 LANG_MAP = {'tam':'Tamil','ta':'Tamil','tel':'Telugu','te':'Telugu','hin':'Hindi','hi':'Hindi','mal':'Malayalam','kan':'Kannada','eng':'English','en':'English'}
 
-gpu_lines = [l for l in subprocess.run(['nvidia-smi', '-L'], capture_output=True, text=True).stdout.splitlines() if 'GPU ' in l]
+gpu_lines = [l for l in subprocess.run('nvidia-smi -L || true', shell=True, capture_output=True, text=True).stdout.splitlines() if 'GPU ' in l]
 NUM_GPUS = len(gpu_lines)
 print(f'Active GPUs: {NUM_GPUS} | /tmp free: {shutil.disk_usage("/tmp").free / (1024**3):.1f} GB')
 
