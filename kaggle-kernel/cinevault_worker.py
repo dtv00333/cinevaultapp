@@ -13,7 +13,11 @@ sc = UserSecretsClient()
 GD_CLIENT_ID     = sc.get_secret('GD_CLIENT_ID')
 GD_CLIENT_SECRET = sc.get_secret('GD_CLIENT_SECRET')
 GD_REFRESH_TOKEN = sc.get_secret('GD_REFRESH_TOKEN')
-GD_ROOT_FOLDER   = sc.get_secret('GD_ROOT_FOLDER')
+GD_ROOT_FOLDER   = sc.get_secret('GD_ROOT_FOLDER').strip()
+# Accept a full Drive folder URL as well as a bare ID
+_m = re.search(r'folders/([A-Za-z0-9_-]+)', GD_ROOT_FOLDER)
+if _m: GD_ROOT_FOLDER = _m.group(1)
+GD_CLIENT_ID, GD_CLIENT_SECRET, GD_REFRESH_TOKEN = GD_CLIENT_ID.strip(), GD_CLIENT_SECRET.strip(), GD_REFRESH_TOKEN.strip()
 
 subprocess.run(['apt-get', '-qq', 'update'], check=False)
 subprocess.run(['apt-get', '-qq', 'install', '-y', 'aria2', 'ffmpeg'], check=True)
@@ -52,6 +56,7 @@ def gd_find(parent_id, name, folder_only=False):
     q = f"'{parent_id}' in parents and name='{safe}' and trashed=false"
     if folder_only: q += " and mimeType='application/vnd.google-apps.folder'"
     r = requests.get('https://www.googleapis.com/drive/v3/files', params={'q': q, 'fields': 'files(id,name)', 'pageSize': 1}, headers={'Authorization': f'Bearer {get_token()}'}, timeout=20)
+    if not r.ok: raise RuntimeError(f'Drive search failed in folder {parent_id}: {r.status_code} {r.text[:300]}')
     fs = r.json().get('files', [])
     return fs[0]['id'] if fs else None
 
@@ -215,6 +220,13 @@ def process_job(job):
 
 # === AUTO-RUN ONCE & AUTO-SHUTDOWN (Saves your 30 hrs/week GPU quota!) ===
 os.makedirs(WORK_ROOT, exist_ok=True)
+
+# Startup check: prove we are looking at the same Drive folder and queue as the Worker
+_fr = requests.get(f'https://www.googleapis.com/drive/v3/files/{GD_ROOT_FOLDER}', params={'fields': 'name,mimeType'}, headers={'Authorization': f'Bearer {get_token()}'}, timeout=20)
+if not _fr.ok:
+    raise SystemExit(f'Cannot open GD_ROOT_FOLDER ({GD_ROOT_FOLDER[:6]}...): {_fr.status_code} {_fr.text[:300]}  -> check the Kaggle secrets match the Cloudflare ones')
+_q0 = gd_read_json('queue.json', None)
+print(f"Drive folder: {_fr.json().get('name')} | queue.json: " + ('NOT FOUND' if _q0 is None else f"{len(_q0)} job(s), statuses: {[j.get('status') for j in _q0]}"))
 while True:
     pending = [j for j in gd_read_json('queue.json', []) if j.get('status') == 'queued']
     if not pending:
