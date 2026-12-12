@@ -52,12 +52,21 @@
         <input id="jobTitle" type="text" placeholder="Movie Title (optional)" class="md:col-span-3 px-3 py-2 rounded-lg bg-[#0b0b0f] border border-zinc-700 text-sm text-white" />
         <input id="jobPin" type="password" placeholder="Admin PIN" class="md:col-span-2 px-3 py-2 rounded-lg bg-[#0b0b0f] border border-zinc-700 text-sm text-white" />
         <button id="submitJobBtn" type="button" class="md:col-span-1 py-2 rounded-lg bg-[#e50914] hover:bg-red-700 text-white text-sm font-bold">Go</button>
+        <select id="jobMode" title="Stream = plays everywhere; Compress = one small HEVC file to keep/download" class="md:col-span-3 px-3 py-2 rounded-lg bg-[#0b0b0f] border border-zinc-700 text-sm text-white">
+          <option value="stream">Stream (all devices)</option>
+          <option value="compress">Compress (small HEVC file)</option>
+        </select>
+        <select id="jobQuality" title="Compress quality" class="hidden md:col-span-3 px-3 py-2 rounded-lg bg-[#0b0b0f] border border-zinc-700 text-sm text-white">
+          <option value="high">High quality (bigger)</option>
+          <option value="balanced" selected>Balanced</option>
+          <option value="small">Smallest file</option>
+        </select>
         <select id="jobMaxRes" title="Highest quality to make (lower = faster)" class="md:col-span-2 px-3 py-2 rounded-lg bg-[#0b0b0f] border border-zinc-700 text-sm text-white">
           <option value="2160">Up to 4K</option>
           <option value="1080" selected>Up to 1080p (faster)</option>
           <option value="720">Up to 720p (fastest)</option>
         </select>
-        <input id="jobSubUrl" type="text" placeholder="Subtitle .srt / .vtt link (optional)" class="md:col-span-7 px-3 py-2 rounded-lg bg-[#0b0b0f] border border-zinc-700 text-sm text-white" />
+        <input id="jobSubUrl" type="text" placeholder="Subtitle .srt / .vtt link (optional)" class="md:col-span-4 px-3 py-2 rounded-lg bg-[#0b0b0f] border border-zinc-700 text-sm text-white" />
         <input id="jobSubLang" type="text" maxlength="3" placeholder="Lang (eng/tam)" class="md:col-span-3 px-3 py-2 rounded-lg bg-[#0b0b0f] border border-zinc-700 text-sm text-white" />
       </div>
       <p id="jobSubmitMsg" class="text-xs text-emerald-400"></p>
@@ -222,7 +231,9 @@
             <p class="text-xs text-zinc-400">${m.origSizeGB || 10} GB &rarr; ${m.compSizeGB || 1.5} GB • ${m.codec || 'H.264 ABR'}</p>
             <div class="flex gap-2 pt-2">
               <button data-play="${i}" class="flex-1 py-2 rounded-lg bg-[#e50914] hover:bg-red-700 text-white text-xs font-bold">Play 4K/HD</button>
-              <button data-copy="${i}" class="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-emerald-400 text-xs font-semibold">Copy .m3u8</button>
+              ${m.type === 'file'
+                ? `<a href="${m.streamUrl}?dl=1" class="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-emerald-400 text-xs font-semibold">⬇ Download</a>`
+                : `<button data-copy="${i}" class="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-emerald-400 text-xs font-semibold">Copy .m3u8</button>`}
               <button data-del="${i}" title="Remove" class="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-red-900 text-zinc-300 text-xs font-semibold">🗑</button>
             </div>
           </div>`;
@@ -256,7 +267,13 @@
       qs.innerHTML = '<option value="-1">Auto Quality</option>'; as.innerHTML = ''; as.classList.add('hidden');
       const ss = document.getElementById('subSelect'); ss.innerHTML = ''; ss.classList.add('hidden');
       window.scrollTo({ top: 0, behavior: 'smooth' });
-      if (hls) hls.destroy();
+      if (hls) { hls.destroy(); hls = null; }
+      if (/\.mp4(\?|$)/i.test(url)) {
+        v.src = url;
+        st.textContent = 'Playing HEVC file. No picture? Use ⬇ Download and open it in VLC.';
+        v.play().catch(() => {});
+        return;
+      }
       if (Hls.isSupported()) {
         hls = new Hls({ subtitleDisplay: true }); hls.loadSource(url); hls.attachMedia(v);
         hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, (_, data) => {
@@ -302,6 +319,8 @@
         const res = await fetch(WORKER_URL + '/api/queue', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url, title, pin,
+            mode: document.getElementById('jobMode').value,
+            quality: document.getElementById('jobQuality').value,
             maxRes: parseInt(document.getElementById('jobMaxRes').value, 10),
             subUrl: document.getElementById('jobSubUrl').value.trim(),
             subLang: document.getElementById('jobSubLang').value.trim().toLowerCase() })
@@ -324,7 +343,8 @@
       const idx = parseInt(e.target.value, 10);
       hls.subtitleDisplay = idx >= 0; hls.subtitleTrack = idx;
     });
-    document.getElementById('closePlayerBtn').addEventListener('click', () => { const v = document.getElementById('vid'); v.pause(); if (hls) hls.destroy(); document.getElementById('playerWrap').classList.add('hidden'); });
+    document.getElementById('jobMode').addEventListener('change', e => document.getElementById('jobQuality').classList.toggle('hidden', e.target.value !== 'compress'));
+    document.getElementById('closePlayerBtn').addEventListener('click', () => { const v = document.getElementById('vid'); v.pause(); v.removeAttribute('src'); v.load(); if (hls) hls.destroy(); document.getElementById('playerWrap').classList.add('hidden'); });
     document.getElementById('searchBox').addEventListener('input', renderGrid);
     document.getElementById('refreshQueueBtn').addEventListener('click', fetchQueue);
     document.getElementById('clearFinishedBtn').addEventListener('click', () => removeFromQueue({ clearFinished: true }));

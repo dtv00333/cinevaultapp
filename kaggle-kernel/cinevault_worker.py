@@ -12,15 +12,28 @@ Speed:
   * Audio and subtitles are extracted on the CPU at the same time as the video encode.
   * Each rung is ONE .ts file with byte ranges (hls single_file) -> a 3-hour film is ~10 files,
     not ~10,000, so the Drive upload is fast and not rate-limited. Big files use resumable upload.
+Job mode 'compress' instead makes ONE small high-quality HEVC (H.265) .mp4 for keeping / downloading
+(family videos, camera footage): GPU hevc_nvenc 10-bit constant-quality, all audio tracks, subtitles inside.
 Then it updates library.json and EXITS so Kaggle stops using your quota.
 """
 import os, re, json, time, math, shutil, random, threading, requests, subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from kaggle_secrets import UserSecretsClient
-
-# ---------------------------------------------------------------- secrets (Kaggle Add-ons -> Secrets)
-sc = UserSecretsClient()
-def _secret(name): return (sc.get_secret(name) or '').strip()
+# ---------------------------------------------------------------- secrets: Kaggle (Add-ons -> Secrets),
+# Google Colab (key icon -> Secrets, "Notebook access" ON) or plain environment variables
+def _secret_reader():
+    try:
+        from kaggle_secrets import UserSecretsClient
+        c = UserSecretsClient(); return 'Kaggle', lambda n: c.get_secret(n)
+    except Exception: pass
+    try:
+        from google.colab import userdata
+        return 'Colab', lambda n: userdata.get(n)
+    except Exception: pass
+    return 'env', lambda n: os.environ.get(n, '')
+PLATFORM, _read = _secret_reader()
+def _secret(name):
+    try: return (_read(name) or '').strip()
+    except Exception as e: raise SystemExit(f'Secret {name} missing on {PLATFORM}: {e}')
 GD_CLIENT_ID, GD_CLIENT_SECRET = _secret('GD_CLIENT_ID'), _secret('GD_CLIENT_SECRET')
 GD_REFRESH_TOKEN, GD_ROOT_FOLDER = _secret('GD_REFRESH_TOKEN'), _secret('GD_ROOT_FOLDER')
 _m = re.search(r'folders/([A-Za-z0-9_-]+)', GD_ROOT_FOLDER)   # accept a full folder URL too
@@ -38,6 +51,9 @@ SEG_SEC    = 6
 LADDER = [('2160p', 3840, 6000), ('1080p', 1920, 3000), ('720p', 1280, 1600), ('480p', 854, 800)]
 AUDIO_KBPS   = 128
 NVENC_PRESET = 'p2'          # p1 = fastest ... p7 = best quality
+# compress mode: (NVENC constant quality, x265 CRF) - lower = better quality, bigger file
+COMPRESS_Q   = {'high': (24, 22), 'balanced': (28, 25), 'small': (32, 28)}
+COPY_AUDIO   = {'aac', 'ac3', 'eac3', 'mp3', 'alac'}
 TEXT_SUBS    = {'subrip', 'srt', 'ass', 'ssa', 'mov_text', 'webvtt', 'text'}
 LANG_MAP = {'tam': 'Tamil', 'ta': 'Tamil', 'tel': 'Telugu', 'te': 'Telugu', 'hin': 'Hindi', 'hi': 'Hindi',
             'mal': 'Malayalam', 'kan': 'Kannada', 'eng': 'English', 'en': 'English'}
@@ -46,17 +62,29 @@ def _gpu_count():
     out = subprocess.run('nvidia-smi -L || true', shell=True, capture_output=True, text=True).stdout
     return len([l for l in out.splitlines() if 'GPU ' in l])
 
+CUDA_FMT = True   # does scale_cuda accept format= ? (ffmpeg 5+; Colab's ffmpeg 4.4 does not)
 def _gpu_pipeline_ok(g):
-    """Prove NVDEC-side upload + scale_cuda + NVENC really work on this GPU before relying on them."""
-    cmd = ['ffmpeg', '-v', 'error', '-init_hw_device', f'cuda=cu:{g}', '-filter_hw_device', 'cu',
-           '-f', 'lavfi', '-i', 'testsrc2=s=640x360:d=1', '-vf', 'format=nv12,hwupload,scale_cuda=320:180:format=yuv420p',
-           '-c:v', 'h264_nvenc', '-f', 'null', '-']
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode: print(f'  GPU {g} pipeline test failed: {r.stderr.strip()[:200]}')
-    return r.returncode == 0
+    """Prove upload + scale_cuda + NVENC really work on this GPU before relying on them."""
+    global CUDA_FMT
+    def _try(vf):
+        return subprocess.run(['ffmpeg', '-v', 'error', '-init_hw_device', f'cuda=cu:{g}', '-filter_hw_device', 'cu',
+                               '-f', 'lavfi', '-i', 'testsrc2=s=640x360:d=1', '-vf', vf, '-c:v', 'h264_nvenc', '-f', 'null', '-'],
+                              capture_output=True, text=True)
+    r = _try('format=nv12,hwupload,scale_cuda=320:180:format=yuv420p')
+    if r.returncode == 0: return True
+    r2 = _try('format=nv12,hwupload,scale_cuda=320:180')
+    if r2.returncode == 0:
+        CUDA_FMT = False; return True
+    print(f'  GPU {g} pipeline test failed: {r2.stderr.strip()[:200]}')
+    return False
+
+def cuda_scale(w, h, fmt):
+    return f'scale_cuda={w}:{h}:format={fmt}' if CUDA_FMT else f'scale_cuda={w}:{h}'
 
 NUM_GPUS = _gpu_count()
 GPU_IDS  = [g for g in range(NUM_GPUS) if _gpu_pipeline_ok(g)]
+print(f'Platform: {PLATFORM} | ffmpeg {subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.split()[2]} | '
+      f'scale_cuda format: {CUDA_FMT}')
 print(f'Active GPUs: {NUM_GPUS} (usable for NVENC: {len(GPU_IDS)}) | CPU cores: {os.cpu_count()} | '
       f'/tmp free: {shutil.disk_usage("/tmp").free / (1024**3):.1f} GB')
 
@@ -189,6 +217,7 @@ def gd_write_json(name, obj):
 def mime_for(fn):
     if fn.endswith('.m3u8'): return 'application/vnd.apple.mpegurl'
     if fn.endswith('.vtt'):  return 'text/vtt'
+    if fn.endswith('.mp4'):  return 'video/mp4'
     return 'video/mp2t'
 
 def gd_upload_tree(local_dir, remote_parent_id, on_progress=None):
@@ -271,10 +300,11 @@ def probe_media(path):
         if t == 'video' and vid is None and st.get('width') and (st.get('disposition') or {}).get('attached_pic', 0) == 0:
             num, den = (st.get('avg_frame_rate') or st.get('r_frame_rate') or '24/1').split('/')
             fps = float(num) / float(den) if float(den or 0) else 24.0
-            vid = {'w': int(st['width']), 'h': int(st['height']), 'fps': fps if 1 < fps < 121 else 24.0, 'codec': st.get('codec_name')}
+            vid = {'w': int(st['width']), 'h': int(st['height']), 'fps': fps if 1 < fps < 121 else 24.0, 'codec': st.get('codec_name'),
+                   'ten_bit': '10' in (st.get('pix_fmt') or '') or '12' in (st.get('pix_fmt') or '')}
         elif t == 'audio':
             nm = (tags.get('title') or '').strip() or LANG_MAP.get(lc, f'Audio {a_idx + 1}')
-            audios.append({'idx': a_idx, 'lang': lc, 'name': nm[:24].replace('"', '')}); a_idx += 1
+            audios.append({'idx': a_idx, 'lang': lc, 'name': nm[:24].replace('"', ''), 'codec': st.get('codec_name')}); a_idx += 1
         elif t == 'subtitle':
             if st.get('codec_name') in TEXT_SUBS:
                 nm = (tags.get('title') or '').strip() or LANG_MAP.get(lc, f'Subtitle {s_idx + 1}')
@@ -338,12 +368,12 @@ def encode_group(src, rungs, mode, gpu, vid, dur, local_dir, on_frac):
         head = ['ffmpeg', '-y', '-v', 'error', '-hwaccel', 'cuda', '-hwaccel_device', str(gpu), '-hwaccel_output_format', 'cuda',
                 '-extra_hw_frames', '8', '-i', src]
         pre = f'[0:v:0]split={n}{labels}' if n > 1 else '[0:v:0]null[s0]'
-        scale = lambda i, r: f'[s{i}]scale_cuda={r["w"]}:{r["h"]}:format=yuv420p[o{i}]'
+        scale = lambda i, r: f'[s{i}]{cuda_scale(r["w"], r["h"], "yuv420p")}[o{i}]'
         enc = 'nvenc'
     elif mode == 'gpu_enc':  # CPU decode (e.g. AV1 on T4) -> upload once -> scale_cuda -> NVENC
         head = ['ffmpeg', '-y', '-v', 'error', '-init_hw_device', f'cuda=cu:{gpu}', '-filter_hw_device', 'cu', '-i', src]
         pre = f'[0:v:0]format=nv12,hwupload,split={n}{labels}' if n > 1 else '[0:v:0]format=nv12,hwupload[s0]'
-        scale = lambda i, r: f'[s{i}]scale_cuda={r["w"]}:{r["h"]}:format=yuv420p[o{i}]'
+        scale = lambda i, r: f'[s{i}]{cuda_scale(r["w"], r["h"], "yuv420p")}[o{i}]'
         enc = 'nvenc'
     else:                  # all CPU, still a single decode
         head = ['ffmpeg', '-y', '-v', 'error', '-i', src]
@@ -366,7 +396,8 @@ def encode_video(src, rungs, vid, dur, local_dir, on_frac):
                      [(GPU_IDS[0], rungs[:1]), (GPU_IDS[1], rungs[1:])]
         else:
             groups = [(GPU_IDS[0], rungs)]
-        modes = ['gpu', 'gpu_enc', 'cpu'] if vid['codec'] in ('h264', 'hevc', 'vp9', 'mpeg2video', 'mpeg4', 'vc1', 'vp8') else ['gpu_enc', 'cpu']
+        full_gpu_ok = CUDA_FMT or not vid.get('ten_bit')
+        modes = ['gpu', 'gpu_enc', 'cpu'] if full_gpu_ok and vid['codec'] in ('h264', 'hevc', 'vp9', 'mpeg2video', 'mpeg4', 'vc1', 'vp8') else ['gpu_enc', 'cpu']
     else:
         groups, modes = [(None, rungs)], ['cpu']
     fracs = [0.0] * len(groups)
@@ -465,6 +496,48 @@ def write_master(local_dir, rungs, audios, sub_tracks):
         m.append(f'{r["name"]}/index.m3u8')
     open(os.path.join(local_dir, 'master.m3u8'), 'w', encoding='utf-8').write('\n'.join(m) + '\n')
 
+# ---------------------------------------------------------------- compress mode (one HEVC .mp4)
+def compress_file(src, vid, audios, sub_files, out_path, max_res, quality, dur, on_frac):
+    cq, crf = COMPRESS_Q.get(quality, COMPRESS_Q['balanced'])
+    cap_w = {2160: 3840, 1440: 2560, 1080: 1920, 720: 1280}.get(int(max_res or 2160), 3840)
+    ow = even(min(cap_w, vid['w'])); oh = even(vid['h'] * ow / vid['w'])
+    inputs = ['-i', src]
+    for sfile in sub_files: inputs += ['-i', sfile['file']]
+    maps = ['-map', '0:v:0']
+    for i, a in enumerate(audios):
+        maps += ['-map', f'0:a:{a["idx"]}', f'-metadata:s:a:{i}', f'language={a["lang"]}', f'-metadata:s:a:{i}', f'title={a["name"]}']
+        maps += [f'-c:a:{i}', 'copy'] if a.get('codec') in COPY_AUDIO else [f'-c:a:{i}', 'aac', f'-b:a:{i}', '192k']
+    for j, sfile in enumerate(sub_files):
+        maps += ['-map', f'{j + 1}:s:0', f'-metadata:s:s:{j}', f'language={sfile["lang"]}', f'-metadata:s:s:{j}', f'title={sfile["name"]}']
+    if sub_files: maps += ['-c:s', 'mov_text']
+    tail = maps + ['-map_metadata', '0', '-tag:v', 'hvc1', '-movflags', '+faststart', '-f', 'mp4', out_path]
+    nv_good = ['-c:v', 'hevc_nvenc', '-preset', 'p6', '-tune', 'hq', '-rc', 'vbr', '-cq', str(cq), '-b:v', '0',
+               '-spatial-aq', '1', '-rc-lookahead', '20', '-bf', '3']
+    nv_safe = ['-c:v', 'hevc_nvenc', '-preset', 'p5', '-rc', 'vbr', '-cq', str(cq), '-b:v', '0']
+    attempts = []
+    gpu = GPU_IDS[0] if GPU_IDS else None
+    hw_decode = vid['codec'] in ('h264', 'hevc', 'vp9', 'mpeg2video', 'mpeg4', 'vc1', 'vp8')
+    if gpu is not None:
+        dec = ['-hwaccel', 'cuda', '-hwaccel_device', str(gpu), '-hwaccel_output_format', 'cuda', '-extra_hw_frames', '8']
+        up  = ['-init_hw_device', f'cuda=cu:{gpu}', '-filter_hw_device', 'cu']
+        if hw_decode and CUDA_FMT:
+            attempts.append(('GPU 10-bit', dec, cuda_scale(ow, oh, 'p010le'), nv_good + ['-profile:v', 'main10']))
+            attempts.append(('GPU 8-bit', dec, cuda_scale(ow, oh, 'yuv420p'), nv_safe + ['-profile:v', 'main']))
+        elif hw_decode:   # old ffmpeg: frames keep the source bit depth
+            prof = 'main10' if vid.get('ten_bit') else 'main'
+            attempts.append((f'GPU {"10" if vid.get("ten_bit") else "8"}-bit', dec, cuda_scale(ow, oh, ''), nv_good + ['-profile:v', prof]))
+        attempts.append(('GPU 10-bit upload', up, f'format=p010le,hwupload,{cuda_scale(ow, oh, "p010le")}', nv_safe + ['-profile:v', 'main10']))
+        attempts.append(('GPU encode', up, f'format=nv12,hwupload,{cuda_scale(ow, oh, "nv12")}', nv_safe + ['-profile:v', 'main']))
+    attempts.append(('CPU x265', [], f'scale={ow}:{oh}:flags=lanczos,format=yuv420p10le',
+                     ['-c:v', 'libx265', '-preset', 'fast', '-crf', str(crf), '-x265-params', 'log-level=error']))
+    for label, pre, vf, venc in attempts:
+        print(f'  Compress {ow}x{oh} with {label} (quality: {quality})')
+        if os.path.exists(out_path): os.remove(out_path)
+        cmd = ['ffmpeg', '-y', '-v', 'error'] + pre + inputs + ['-vf', vf] + venc + tail
+        if run_ffmpeg(cmd, dur, lambda f, label=label: on_frac(f, label), label=label)[0] == 0:
+            return label, ow, oh
+    raise RuntimeError('Compress failed with every encoder')
+
 # ---------------------------------------------------------------- one job
 def process_job(job):
     jid = job['id']; t0 = time.time()
@@ -488,6 +561,8 @@ def process_job(job):
     if os.path.exists(local_dir): shutil.rmtree(local_dir)
     os.makedirs(local_dir, exist_ok=True)
     dur, vid, audios, subs = probe_media(src_path)
+    if job.get('mode') == 'compress':
+        return compress_job(job, jid, t0, slug, title, src_path, dl_dir, local_dir, orig_gb, dur, vid, audios, subs)
     rungs = plan_rungs(vid, job.get('maxRes') or 2160)
     print(f'  Source {vid["w"]}x{vid["h"]} {vid["codec"]} {vid["fps"]:.2f}fps, {fmt_time(dur)}, '
           f'{len(audios)} audio, {len(subs)} text subtitle track(s) -> {", ".join(r["name"] for r in rungs)}')
@@ -516,6 +591,31 @@ def process_job(job):
     json.dump(meta, open(meta_path, 'w'))
     return finish_job(jid, t0, slug, title, local_dir, dl_dir, orig_gb, meta)
 
+def compress_job(job, jid, t0, slug, title, src_path, dl_dir, local_dir, orig_gb, dur, vid, audios, subs):
+    progress = Throttle(jid)
+    quality = job.get('quality') if job.get('quality') in COMPRESS_Q else 'balanced'
+    print(f'  Source {vid["w"]}x{vid["h"]} {vid["codec"]} {vid["fps"]:.2f}fps, {fmt_time(dur)} -> compress ({quality})')
+    progress(force=True, status='encoding', progress=10, stage='Preparing subtitles...', eta='--:--')
+    sub_files = extract_subtitles(src_path, subs, job, dl_dir, local_dir)
+    out_name = f'{slug}.mp4'
+    out_path = os.path.join(local_dir, out_name)
+    t_enc = time.time()
+    def on_frac(frac, label):
+        el = time.time() - t_enc
+        eta = fmt_time(el / frac - el) if frac > 0.02 else '--:--'
+        progress(status='encoding', progress=10 + int(frac * 70), eta=eta,
+                 stage=f'Compressing to HEVC on {label} ({frac * dur / max(el, 1):.1f}x realtime)')
+    label, ow, oh = compress_file(src_path, vid, audios, sub_files, out_path, job.get('maxRes') or 2160, quality, dur, on_frac)
+    for sfile in sub_files:
+        try: os.remove(sfile['file'])
+        except OSError: pass
+    out_gb = os.path.getsize(out_path) / 1024 ** 3
+    print(f'  Compressed {orig_gb:.2f} GB -> {out_gb:.2f} GB in {fmt_time(time.time() - t_enc)} ({label})')
+    meta = {'type': 'file', 'file': out_name, 'qualities': [f'{oh}p HEVC'], 'audios': [a['name'] for a in audios],
+            'subtitles': [s['name'] for s in sub_files], 'gpu': label.startswith('GPU')}
+    json.dump(meta, open(os.path.join(local_dir, 'meta.json'), 'w'))
+    return finish_job(jid, t0, slug, title, local_dir, dl_dir, orig_gb, meta)
+
 def finish_job(jid, t0, slug, title, local_dir, dl_dir, orig_gb, meta):
     progress = Throttle(jid)
     progress(force=True, status='syncing', progress=82, stage='Uploading to Google Drive...', eta='--:--')
@@ -525,9 +625,13 @@ def finish_job(jid, t0, slug, title, local_dir, dl_dir, orig_gb, meta):
     out_gb = folder_size_gb(local_dir)
     print(f'  Uploaded {out_gb:.2f} GB in {fmt_time(time.time() - t_up)}')
     lib = [m for m in gd_read_json('library.json', []) if m.get('id') != slug]
+    is_file = meta.get('type') == 'file'
     lib.insert(0, {'id': slug, 'title': title, 'origSizeGB': round(orig_gb, 2), 'compSizeGB': round(out_gb, 2),
-                   'codec': 'H.264 ' + ('GPU' if meta.get('gpu') else 'CPU') + ' ABR', 'resolution': ' / '.join(meta['qualities']),
-                   'audios': meta.get('audios', []), 'subtitles': meta.get('subtitles', []), 'streamPath': f'/hls/{slug}/master.m3u8'})
+                   'type': 'file' if is_file else 'hls',
+                   'codec': ('HEVC ' if is_file else 'H.264 ') + ('GPU' if meta.get('gpu') else 'CPU') + ('' if is_file else ' ABR'),
+                   'resolution': ' / '.join(meta['qualities']),
+                   'audios': meta.get('audios', []), 'subtitles': meta.get('subtitles', []),
+                   'streamPath': f'/hls/{slug}/{meta["file"]}' if is_file else f'/hls/{slug}/master.m3u8'})
     gd_write_json('library.json', lib)
     shutil.rmtree(dl_dir, ignore_errors=True); shutil.rmtree(local_dir, ignore_errors=True)
     update_job(jid, status='done', progress=100, stage=f'Live 24/7! ({fmt_time(time.time() - t0)})', eta='00:00')
